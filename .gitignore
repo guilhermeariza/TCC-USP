@@ -46,6 +46,12 @@ Thumbs.db
 .claude/projects/
 .claude/tool-results/
 
+# Gemini/Antigravity settings
+.gemini/
+
+# Agent workflows (local)
+.agent/
+
 # Temporary files
 tmp/
 temp/
