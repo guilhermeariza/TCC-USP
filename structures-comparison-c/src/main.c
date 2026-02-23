@@ -195,9 +195,12 @@ void run_workload_a(int n) {
     lsm_free(lsm);
 }
 
-void run_benchmarks() {
+void run_benchmarks(const char* data_dir) {
     int n = 5000;
-    printf("Starting C Benchmarks with N = %d\n", n);
+    printf("Starting C Benchmarks with N = %d (Data Dir: %s)\n", n, data_dir);
+
+    char lsm_path[512];
+    snprintf(lsm_path, sizeof(lsm_path), "%s/lsm_data_c", data_dir);
 
 // --- B-Tree ---
     printf("\n=== B-Tree Benchmark (Direct I/O, N=%d) ===\n", n);
@@ -249,10 +252,13 @@ void run_benchmarks() {
     // --- LSM-Tree ---
     printf("\n=== LSM-Tree Benchmark ===\n");
     // Ensure data dir exists or is handled
-    system("rm -rf lsm_data_c");
-    system("mkdir -p lsm_data_c");
+    char rm_cmd[1024], mkdir_cmd[1024];
+    snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf %s", lsm_path);
+    snprintf(mkdir_cmd, sizeof(mkdir_cmd), "mkdir -p %s", lsm_path);
+    system(rm_cmd);
+    system(mkdir_cmd);
     
-    LSMTree* lsm = lsm_create(1000, "lsm_data_c");
+    LSMTree* lsm = lsm_create(1000, lsm_path);
 
     // Insert
     start = get_time_sec();
@@ -282,7 +288,11 @@ void run_benchmarks() {
     run_workload_a(n);
 }
 
-int main() {
-    run_benchmarks();
+int main(int argc, char *argv[]) {
+    const char* data_dir = ".";
+    if (argc > 1) {
+        data_dir = argv[1];
+    }
+    run_benchmarks(data_dir);
     return 0;
 }

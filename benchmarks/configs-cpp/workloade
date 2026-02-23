@@ -1,0 +1,15 @@
+recordcount=10000000
+operationcount=1000000
+
+readallfields=true
+
+readproportion=0
+updateproportion=0
+scanproportion=0.95
+insertproportion=0.05
+
+minscanlength=1
+maxscanlength=100
+scanlengthdistribution=uniform
+
+requestdistribution=zipfian

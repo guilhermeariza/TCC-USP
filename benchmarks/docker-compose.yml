@@ -10,7 +10,7 @@ services:
       POSTGRES_PASSWORD: ycsb
       POSTGRES_DB: ycsb
     volumes:
-      - pgdata:/var/lib/postgresql/data
+      - ${STORAGE_PATH}/postgres:/var/lib/postgresql/data
     healthcheck:
       test: [ "CMD-SHELL", "pg_isready -U ycsb" ]
       interval: 5s
@@ -27,10 +27,24 @@ services:
       - ./results:/app/results
       - ./analysis:/app/analysis
       - ./scripts:/app/scripts
+      - ${STORAGE_PATH}/bench_data:/app/data
     environment:
       PG_HOST: postgres
       PG_PORT: 5432
     # The entrypoint script will run the benchmarks
 
-volumes:
-  pgdata:
+    # --- YCSB-cpp: RocksDB (LSM-Tree) vs LMDB (B+Tree) ---
+    # Benchmarks embarcados - não requer PostgreSQL
+    # Executar isoladamente: docker-compose run benchmark-cpp
+    # Teste rápido: docker-compose run benchmark-cpp --quick-test
+  benchmark-cpp:
+    build:
+      context: .
+      dockerfile: Dockerfile.ycsb-cpp
+    volumes:
+      - ./runs:/app/runs
+      - ./configs-cpp:/app/configs
+      - ./analysis:/app/analysis
+      - ./scripts:/app/scripts
+      - ${STORAGE_PATH}/cpp_bench_data/rocksdb:/tmp/rocksdb_ycsb_cpp
+      - ${STORAGE_PATH}/cpp_bench_data/lmdb:/tmp/lmdb_ycsb_cpp
