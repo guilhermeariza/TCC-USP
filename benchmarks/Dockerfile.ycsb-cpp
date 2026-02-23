@@ -1,0 +1,79 @@
+# =============================================================================
+# Dockerfile.ycsb-cpp
+# Build YCSB-cpp com bindings para LMDB (B+Tree) e RocksDB (LSM-Tree)
+# Para benchmark direto de estruturas de dados em NVMe SSD
+# =============================================================================
+
+# --- Stage 1: Builder ---
+FROM ubuntu:22.04 AS builder
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Instalar dependências de build
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    cmake \
+    pkg-config \
+    liblmdb-dev \
+    librocksdb-dev \
+    libsnappy-dev \
+    libgflags-dev \
+    zlib1g-dev \
+    libbz2-dev \
+    liblz4-dev \
+    libzstd-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# Copiar o código-fonte do YCSB-cpp (pré-clonado localmente)
+COPY YCSB-cpp-src/ /build/YCSB-cpp/
+
+# Compilar YCSB-cpp com bindings LMDB e RocksDB
+WORKDIR /build/YCSB-cpp
+RUN mkdir -p build && cd build && \
+    cmake \
+    -DBIND_ROCKSDB=1 \
+    -DBIND_LMDB=1 \
+    -DWITH_SNAPPY=1 \
+    .. && \
+    make -j$(nproc)
+
+# --- Stage 2: Runtime ---
+FROM ubuntu:22.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Instalar dependências de runtime
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    liblmdb0 \
+    librocksdb6.11 \
+    libsnappy1v5 \
+    libgflags2.2 \
+    zlib1g \
+    libbz2-1.0 \
+    liblz4-1 \
+    libzstd1 \
+    python3 \
+    python3-pip \
+    && rm -rf /var/lib/apt/lists/*
+
+# Instalar pacotes Python para análise
+RUN pip3 install --no-cache-dir pandas matplotlib numpy
+
+# Copiar o binário compilado
+COPY --from=builder /build/YCSB-cpp/build/ycsb /usr/local/bin/ycsb
+
+# Verificar que o binário funciona
+RUN ycsb --help || true
+
+WORKDIR /app
+
+# Copiar configurações e scripts
+COPY configs-cpp/ /app/configs/
+COPY scripts/run_ycsb_cpp.sh /app/scripts/run_ycsb_cpp.sh
+COPY analysis/ /app/analysis/
+
+# Tornar scripts executáveis
+RUN chmod +x /app/scripts/*.sh
+
+# Entrypoint
+ENTRYPOINT ["/app/scripts/run_ycsb_cpp.sh"]
