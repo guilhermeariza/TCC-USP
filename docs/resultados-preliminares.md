@@ -1,3 +1,5 @@
+> [Voltar ao projeto](../README.md) · [Contexto IA](../CLAUDE.md)
+
 # Análise Comparativa de Desempenho entre B-Trees e LSM-Trees em Hardware Moderno (NVMe SSDs)
 
 **Data:** 06 de Fevereiro de 2026

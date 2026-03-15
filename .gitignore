@@ -24,7 +24,9 @@ build/
 
 # Logs
 *.log
-benchmark_execution.log
+
+# Historical logs (preserved in docs/logs/)
+docs/logs/
 
 # Docker
 .dockerignore

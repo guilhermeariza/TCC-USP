@@ -1,3 +1,5 @@
+> Relacionado: [Execução dos Benchmarks](README.md)
+
 # Troubleshooting - Problemas Encontrados e Soluções
 
 Este documento lista todos os problemas encontrados durante a execução do projeto de benchmark e suas respectivas soluções.

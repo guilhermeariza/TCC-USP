@@ -31,6 +31,8 @@ O projeto foi containerizado para garantir reprodutibilidade. Você só precisa 
 
 ## 📊 Resultados e Análise
 
+Para a análise detalhada dos resultados, consulte [docs/resultados-preliminares.md](docs/resultados-preliminares.md).
+
 Após a conclusão, você encontrará os artefatos nas seguintes pastas (dentro de `benchmarks/`):
 
 *   **`results/`**: Contém os logs brutos de execução.
@@ -44,14 +46,22 @@ Após a conclusão, você encontrará os artefatos nas seguintes pastas (dentro 
 
 ```
 Projeto/
-├── benchmarks/                 # Núcleo da execução
-│   ├── analysis/               # Scripts de geração de gráficos
-│   ├── configs/                # Definições dos workloads YCSB (A-F)
+├── benchmarks/                 # Macro-benchmarks YCSB (Docker)
+│   ├── analysis/               # Scripts de análise e gráficos
+│   ├── configs/                # Workloads YCSB (A-F)
+│   ├── scripts/                # Automação (Python/Bash)
 │   ├── results/                # (Gerado) Logs de saída
-│   ├── scripts/                # Scripts de automação (Python/Bash)
 │   ├── docker-compose.yml      # Orquestração dos containers
 │   └── Dockerfile              # Definição da imagem de benchmark
-├── ProjetoDePesquisa.pdf       # Documento original do projeto
+├── structures-comparison-c/    # Micro-benchmark em C (O_DIRECT)
+├── structures-comparison/      # Implementação comparativa em Rust
+├── docs/                       # Documentação acadêmica
+│   ├── resultados-preliminares.md  # Análise detalhada dos resultados
+│   ├── projeto-de-pesquisa.pdf     # Documento original do projeto
+│   ├── archive/                # Versões anteriores de documentos
+│   ├── logs/                   # Logs de execução históricos
+│   └── templates/              # Templates acadêmicos
+├── scripts/                    # Scripts utilitários
 └── README.md                   # Este arquivo
 ```
 
