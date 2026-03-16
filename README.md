@@ -54,7 +54,6 @@ Projeto/
 │   ├── docker-compose.yml      # Orquestração dos containers
 │   └── Dockerfile              # Definição da imagem de benchmark
 ├── structures-comparison-c/    # Micro-benchmark em C (O_DIRECT)
-├── structures-comparison/      # Implementação comparativa em Rust
 ├── docs/                       # Documentação acadêmica
 │   ├── resultados-preliminares.md  # Análise detalhada dos resultados
 │   ├── projeto-de-pesquisa.pdf     # Documento original do projeto

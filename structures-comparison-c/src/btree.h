@@ -2,7 +2,6 @@
 #define BTREE_H
 
 #include <stdint.h>
-#include <stdint.h>
 #include <stdbool.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -17,21 +16,25 @@ struct BTreeNode {
     uint64_t *values;
     struct BTreeNode **children;
     int num_keys;
-    int t; // Minimum degree
+    int t;
     bool is_leaf;
 };
 
 typedef struct {
     BTreeNode *root;
-    int t; // Min degree
-    pthread_mutex_t lock; // Coarse lock for thread safety
+    int t;
+    pthread_mutex_t lock;
+    int fd;              /* File descriptor para simulacao O_DIRECT */
+    void *aligned_buf;   /* Buffer alinhado 4KB para escrita */
+    char *data_path;     /* Caminho completo do arquivo de disco */
+    unsigned int io_seed; /* Seed para rand_r (thread-safe) */
 } BTree;
 
-BTree* btree_create(int t);
-void btree_insert(BTree *tree, uint64_t key, uint64_t value);
-void btree_insert_mt(BTree *tree, uint64_t key, uint64_t value); // Thread safe wrapper
+BTree*    btree_create(int t, const char *data_dir);
+void      btree_insert(BTree *tree, uint64_t key, uint64_t value);
+void      btree_insert_mt(BTree *tree, uint64_t key, uint64_t value);
 uint64_t* btree_search(BTree *tree, uint64_t key);
-void btree_delete(BTree *tree, uint64_t key);
-void btree_free(BTree *tree);
+void      btree_delete(BTree *tree, uint64_t key);
+void      btree_free(BTree *tree);
 
 #endif
