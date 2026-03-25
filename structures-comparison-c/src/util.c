@@ -128,6 +128,30 @@ int write_direct(int fd, const void *buf, size_t size, int64_t offset) {
 #endif
 }
 
+int read_direct(int fd, void *buf, size_t size, int64_t offset) {
+#ifdef _WIN32
+    HANDLE h = (HANDLE)_get_osfhandle(fd);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    DWORD nread = 0;
+    if (offset < 0) {
+        /* Leitura sequencial */
+        if (!ReadFile(h, buf, (DWORD)size, &nread, NULL)) return -1;
+    } else {
+        OVERLAPPED ov;
+        memset(&ov, 0, sizeof(ov));
+        ov.Offset     = (DWORD)((uint64_t)offset & 0xFFFFFFFFULL);
+        ov.OffsetHigh = (DWORD)(((uint64_t)offset >> 32) & 0xFFFFFFFFULL);
+        if (!ReadFile(h, buf, (DWORD)size, &nread, &ov)) return -1;
+    }
+    return (int)nread;
+#else
+    if (offset < 0) {
+        return (int)read(fd, buf, size);
+    }
+    return (int)pread(fd, buf, size, (off_t)offset);
+#endif
+}
+
 void close_direct(int fd) {
 #ifdef _WIN32
     /* _open_osfhandle: _close fecha o handle subjacente */

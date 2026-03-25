@@ -40,12 +40,60 @@ static BPTreeNode* create_internal(int t) {
     return node;
 }
 
-/* Simulacao de escrita de pagina 4KB (mesma logica do B-Tree) */
-static void simulate_disk_write(BPTree *tree) {
+/* Flush de todas as paginas sujas do buffer pool */
+static void bp_bufferpool_flush(BPTree *tree) {
+    BPBufferPool *bp = &tree->pool;
+    for (int i = 0; i < BPTREE_POOL_SIZE; i++) {
+        if (bp->dirty[i]) {
+            int64_t offset = (int64_t)(bp->page_ids[i]) * 4096;
+            write_direct(tree->fd, tree->aligned_buf, 4096, offset);
+            atomic_fetch_add(&physical_bytes_written, 4096);
+            bp->dirty[i] = 0;
+        }
+    }
+    bp->num_dirty = 0;
+}
+
+/* Marcar pagina como suja no buffer pool */
+static void bp_bufferpool_mark_dirty(BPTree *tree, uint64_t page_id) {
     if (tree->fd == -1 || !tree->aligned_buf) return;
-    int64_t offset = ((int64_t)(rand_r(&tree->io_seed) % 25600)) * 4096;
-    write_direct(tree->fd, tree->aligned_buf, 4096, offset);
-    atomic_fetch_add(&physical_bytes_written, 4096);
+    BPBufferPool *bp = &tree->pool;
+
+    for (int i = 0; i < BPTREE_POOL_SIZE; i++) {
+        if (bp->dirty[i] && bp->page_ids[i] == page_id) {
+            return;
+        }
+    }
+
+    if (bp->num_dirty >= BPTREE_POOL_SIZE) {
+        bp_bufferpool_flush(tree);
+    }
+
+    for (int i = 0; i < BPTREE_POOL_SIZE; i++) {
+        if (!bp->dirty[i]) {
+            bp->dirty[i] = 1;
+            bp->page_ids[i] = page_id;
+            bp->num_dirty++;
+            return;
+        }
+    }
+}
+
+void bptree_flush_pool(BPTree *tree) {
+    pthread_rwlock_wrlock(&tree->rwlock);
+    bp_bufferpool_flush(tree);
+    pthread_rwlock_unlock(&tree->rwlock);
+}
+
+/* Simulacao de leitura de pagina 4KB do disco (O_DIRECT).
+ * Usa buffer local para permitir leituras concorrentes sob rdlock. */
+static void simulate_disk_read(BPTree *tree, unsigned int *seed) {
+    if (tree->fd == -1) return;
+    void *rbuf = alloc_aligned(4096, 4096);
+    if (!rbuf) return;
+    int64_t offset = ((int64_t)(rand_r(seed) % 25600)) * 4096;
+    read_direct(tree->fd, rbuf, 4096, offset);
+    free_aligned(rbuf);
 }
 
 /* ================================================================== */
@@ -63,21 +111,22 @@ static BPTreeNode* find_leaf(BPTreeNode *node, uint64_t key) {
     return node;
 }
 
-uint64_t* bptree_search(BPTree *tree, uint64_t key) {
-    pthread_mutex_lock(&tree->lock);
+uint64_t* bptree_search(BPTree *tree, uint64_t key, unsigned int *seed) {
+    pthread_rwlock_rdlock(&tree->rwlock);
+    simulate_disk_read(tree, seed);  /* Simular leitura de pagina do disco */
     BPTreeNode *leaf = find_leaf(tree->root, key);
     if (!leaf) {
-        pthread_mutex_unlock(&tree->lock);
+        pthread_rwlock_unlock(&tree->rwlock);
         return NULL;
     }
     for (int i = 0; i < leaf->num_keys; i++) {
         if (leaf->keys[i] == key) {
             uint64_t *res = &leaf->values[i];
-            pthread_mutex_unlock(&tree->lock);
+            pthread_rwlock_unlock(&tree->rwlock);
             return res;
         }
     }
-    pthread_mutex_unlock(&tree->lock);
+    pthread_rwlock_unlock(&tree->rwlock);
     return NULL;
 }
 
@@ -210,7 +259,8 @@ static SplitResult bptree_insert_rec(BPTree *tree, BPTreeNode *node, uint64_t ke
 
 void bptree_insert(BPTree *tree, uint64_t key, uint64_t value) {
     atomic_fetch_add(&logical_bytes_written, sizeof(uint64_t) * 2);
-    simulate_disk_write(tree);
+    uint64_t page_id = key / (uint64_t)(2 * tree->t - 1);
+    bp_bufferpool_mark_dirty(tree, page_id);
 
     SplitResult result = bptree_insert_rec(tree, tree->root, key, value);
 
@@ -226,9 +276,9 @@ void bptree_insert(BPTree *tree, uint64_t key, uint64_t value) {
 }
 
 void bptree_insert_mt(BPTree *tree, uint64_t key, uint64_t value) {
-    pthread_mutex_lock(&tree->lock);
+    pthread_rwlock_wrlock(&tree->rwlock);
     bptree_insert(tree, key, value);
-    pthread_mutex_unlock(&tree->lock);
+    pthread_rwlock_unlock(&tree->rwlock);
 }
 
 /* ================================================================== */
@@ -237,11 +287,11 @@ void bptree_insert_mt(BPTree *tree, uint64_t key, uint64_t value) {
 /* ================================================================== */
 
 void bptree_delete(BPTree *tree, uint64_t key) {
-    pthread_mutex_lock(&tree->lock);
+    pthread_rwlock_wrlock(&tree->rwlock);
 
     BPTreeNode *leaf = find_leaf(tree->root, key);
     if (!leaf) {
-        pthread_mutex_unlock(&tree->lock);
+        pthread_rwlock_unlock(&tree->rwlock);
         return;
     }
 
@@ -253,13 +303,14 @@ void bptree_delete(BPTree *tree, uint64_t key) {
                 leaf->values[j] = leaf->values[j + 1];
             }
             leaf->num_keys--;
-            simulate_disk_write(tree);
+            uint64_t page_id = key / (uint64_t)(2 * tree->t - 1);
+            bp_bufferpool_mark_dirty(tree, page_id);
             atomic_fetch_add(&logical_bytes_written, sizeof(uint64_t) * 2);
             break;
         }
     }
 
-    pthread_mutex_unlock(&tree->lock);
+    pthread_rwlock_unlock(&tree->rwlock);
 }
 
 /* ================================================================== */
@@ -267,26 +318,27 @@ void bptree_delete(BPTree *tree, uint64_t key) {
 /* A grande vantagem da B+Tree sobre B-Tree para Workload E (scans)    */
 /* ================================================================== */
 
-BPRangeResult bptree_range_scan(BPTree *tree, uint64_t start, uint64_t end) {
+BPRangeResult bptree_range_scan(BPTree *tree, uint64_t start, uint64_t end, unsigned int *seed) {
     BPRangeResult result = {NULL, NULL, 0, 0};
     int initial_cap = 256;
     result.keys     = (uint64_t*)malloc(sizeof(uint64_t) * initial_cap);
     result.values   = (uint64_t*)malloc(sizeof(uint64_t) * initial_cap);
     result.capacity = initial_cap;
 
-    pthread_mutex_lock(&tree->lock);
+    pthread_rwlock_rdlock(&tree->rwlock);
 
     BPTreeNode *leaf = find_leaf(tree->root, start);
     if (!leaf) {
-        pthread_mutex_unlock(&tree->lock);
+        pthread_rwlock_unlock(&tree->rwlock);
         return result;
     }
 
     /* Percorrer folhas via lista encadeada */
     while (leaf) {
+        simulate_disk_read(tree, seed);  /* Simular leitura de cada pagina-folha */
         for (int i = 0; i < leaf->num_keys; i++) {
             if (leaf->keys[i] > end) {
-                pthread_mutex_unlock(&tree->lock);
+                pthread_rwlock_unlock(&tree->rwlock);
                 return result;
             }
             if (leaf->keys[i] >= start) {
@@ -304,7 +356,7 @@ BPRangeResult bptree_range_scan(BPTree *tree, uint64_t start, uint64_t end) {
         leaf = leaf->next;
     }
 
-    pthread_mutex_unlock(&tree->lock);
+    pthread_rwlock_unlock(&tree->rwlock);
     return result;
 }
 
@@ -322,7 +374,7 @@ BPTree* bptree_create(int t, const char *data_dir) {
     BPTree *tree = (BPTree*)malloc(sizeof(BPTree));
     tree->t    = t;
     tree->root = create_leaf(t);
-    pthread_mutex_init(&tree->lock, NULL);
+    pthread_rwlock_init(&tree->rwlock, NULL);
 
     /* Buffer alinhado para O_DIRECT */
     tree->aligned_buf = alloc_aligned(4096, 4096);
@@ -336,7 +388,9 @@ BPTree* bptree_create(int t, const char *data_dir) {
     snprintf(path, sizeof(path), "%s/bptree_disk_sim.dat", data_dir);
     tree->data_path = strdup(path);
     tree->fd = open_direct(path);
-    tree->io_seed = 67890;
+
+    /* Inicializar buffer pool */
+    memset(&tree->pool, 0, sizeof(BPBufferPool));
 
     return tree;
 }
@@ -357,7 +411,7 @@ static void free_bpnode(BPTreeNode *node) {
 void bptree_free(BPTree *tree) {
     if (!tree) return;
     free_bpnode(tree->root);
-    pthread_mutex_destroy(&tree->lock);
+    pthread_rwlock_destroy(&tree->rwlock);
     if (tree->fd != -1) close_direct(tree->fd);
     if (tree->aligned_buf) free_aligned(tree->aligned_buf);
     if (tree->data_path) free(tree->data_path);

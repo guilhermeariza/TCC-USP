@@ -25,15 +25,64 @@ static BTreeNode* create_node(int t, bool is_leaf) {
     return node;
 }
 
-/* Simulacao de escrita de pagina 4KB em disco (O_DIRECT) */
-static void simulate_disk_write(BTree *tree) {
+/* Flush de todas as paginas sujas do buffer pool */
+static void bufferpool_flush(BTree *tree) {
+    BufferPool *bp = &tree->pool;
+    for (int i = 0; i < BTREE_POOL_SIZE; i++) {
+        if (bp->dirty[i]) {
+            int64_t offset = (int64_t)(bp->page_ids[i]) * 4096;
+            write_direct(tree->fd, tree->aligned_buf, 4096, offset);
+            atomic_fetch_add(&physical_bytes_written, 4096);
+            bp->dirty[i] = 0;
+        }
+    }
+    bp->num_dirty = 0;
+}
+
+/* Marcar pagina como suja no buffer pool; faz flush se pool cheio */
+static void bufferpool_mark_dirty(BTree *tree, uint64_t page_id) {
     if (tree->fd == -1 || !tree->aligned_buf) return;
+    BufferPool *bp = &tree->pool;
 
-    /* Posicao aleatoria no arquivo (arquivo de ~100MB) */
-    int64_t offset = ((int64_t)(rand_r(&tree->io_seed) % 25600)) * 4096;
+    /* Verificar se pagina ja esta suja */
+    for (int i = 0; i < BTREE_POOL_SIZE; i++) {
+        if (bp->dirty[i] && bp->page_ids[i] == page_id) {
+            return; /* Ja suja, sem novo I/O */
+        }
+    }
 
-    write_direct(tree->fd, tree->aligned_buf, 4096, offset);
-    atomic_fetch_add(&physical_bytes_written, 4096);
+    /* Se pool cheio, flush todas as paginas sujas */
+    if (bp->num_dirty >= BTREE_POOL_SIZE) {
+        bufferpool_flush(tree);
+    }
+
+    /* Encontrar slot livre e marcar como sujo */
+    for (int i = 0; i < BTREE_POOL_SIZE; i++) {
+        if (!bp->dirty[i]) {
+            bp->dirty[i] = 1;
+            bp->page_ids[i] = page_id;
+            bp->num_dirty++;
+            return;
+        }
+    }
+}
+
+/* API publica: flush pool antes de calcular WAF */
+void btree_flush_pool(BTree *tree) {
+    pthread_rwlock_wrlock(&tree->rwlock);
+    bufferpool_flush(tree);
+    pthread_rwlock_unlock(&tree->rwlock);
+}
+
+/* Simulacao de leitura de pagina 4KB do disco (O_DIRECT).
+ * Usa buffer local para permitir leituras concorrentes sob rdlock. */
+static void simulate_disk_read(BTree *tree, unsigned int *seed) {
+    if (tree->fd == -1) return;
+    void *rbuf = alloc_aligned(4096, 4096);
+    if (!rbuf) return;
+    int64_t offset = ((int64_t)(rand_r(seed) % 25600)) * 4096;
+    read_direct(tree->fd, rbuf, 4096, offset);
+    free_aligned(rbuf);
 }
 
 /* ================================================================== */
@@ -48,10 +97,11 @@ static uint64_t* btree_search_node(BTreeNode *node, uint64_t key) {
     return btree_search_node(node->children[i], key);
 }
 
-uint64_t* btree_search(BTree *tree, uint64_t key) {
-    pthread_mutex_lock(&tree->lock);
+uint64_t* btree_search(BTree *tree, uint64_t key, unsigned int *seed) {
+    pthread_rwlock_rdlock(&tree->rwlock);
+    simulate_disk_read(tree, seed);  /* Simular leitura de pagina do disco */
     uint64_t* res = (tree->root) ? btree_search_node(tree->root, key) : NULL;
-    pthread_mutex_unlock(&tree->lock);
+    pthread_rwlock_unlock(&tree->rwlock);
     return res;
 }
 
@@ -117,7 +167,9 @@ static void btree_insert_non_full(BTree *tree, BTreeNode *x, uint64_t key, uint6
 
 void btree_insert(BTree *tree, uint64_t key, uint64_t value) {
     atomic_fetch_add(&logical_bytes_written, sizeof(uint64_t) * 2);
-    simulate_disk_write(tree);
+    /* Mapear chave para page_id (simula endereçamento por pagina) */
+    uint64_t page_id = key / (uint64_t)(2 * tree->t - 1);
+    bufferpool_mark_dirty(tree, page_id);
 
     if (tree->root->num_keys == 2 * tree->t - 1) {
         BTreeNode *s = create_node(tree->t, false);
@@ -131,9 +183,9 @@ void btree_insert(BTree *tree, uint64_t key, uint64_t value) {
 }
 
 void btree_insert_mt(BTree *tree, uint64_t key, uint64_t value) {
-    pthread_mutex_lock(&tree->lock);
+    pthread_rwlock_wrlock(&tree->rwlock);
     btree_insert(tree, key, value);
-    pthread_mutex_unlock(&tree->lock);
+    pthread_rwlock_unlock(&tree->rwlock);
 }
 
 /* ================================================================== */
@@ -173,13 +225,14 @@ static int btree_delete_from_node(BTreeNode *node, uint64_t key) {
 }
 
 void btree_delete(BTree *tree, uint64_t key) {
-    pthread_mutex_lock(&tree->lock);
+    pthread_rwlock_wrlock(&tree->rwlock);
     if (tree->root) {
         btree_delete_from_node(tree->root, key);
-        simulate_disk_write(tree);
+        uint64_t page_id = key / (uint64_t)(2 * tree->t - 1);
+        bufferpool_mark_dirty(tree, page_id);
         atomic_fetch_add(&logical_bytes_written, sizeof(uint64_t) * 2);
     }
-    pthread_mutex_unlock(&tree->lock);
+    pthread_rwlock_unlock(&tree->rwlock);
 }
 
 /* ================================================================== */
@@ -190,7 +243,7 @@ BTree* btree_create(int t, const char *data_dir) {
     BTree *tree = (BTree*)malloc(sizeof(BTree));
     tree->t    = t;
     tree->root = create_node(t, true);
-    pthread_mutex_init(&tree->lock, NULL);
+    pthread_rwlock_init(&tree->rwlock, NULL);
 
     /* Preparar buffer alinhado para O_DIRECT */
     tree->aligned_buf = alloc_aligned(4096, 4096);
@@ -204,7 +257,9 @@ BTree* btree_create(int t, const char *data_dir) {
     snprintf(path, sizeof(path), "%s/btree_disk_sim.dat", data_dir);
     tree->data_path = strdup(path);
     tree->fd = open_direct(path);
-    tree->io_seed = 12345;
+
+    /* Inicializar buffer pool */
+    memset(&tree->pool, 0, sizeof(BufferPool));
 
     return tree;
 }
@@ -224,7 +279,7 @@ static void free_node(BTreeNode *node) {
 void btree_free(BTree *tree) {
     if (!tree) return;
     free_node(tree->root);
-    pthread_mutex_destroy(&tree->lock);
+    pthread_rwlock_destroy(&tree->rwlock);
     if (tree->fd != -1) close_direct(tree->fd);
     if (tree->aligned_buf) free_aligned(tree->aligned_buf);
     if (tree->data_path) free(tree->data_path);

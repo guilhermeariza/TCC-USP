@@ -48,6 +48,9 @@ int open_direct(const char *path);
 /* Escrita direta alinhada — pwrite portavel */
 int write_direct(int fd, const void *buf, size_t size, int64_t offset);
 
+/* Leitura direta alinhada — pread portavel */
+int read_direct(int fd, void *buf, size_t size, int64_t offset);
+
 /* Fechar file descriptor portavel */
 void close_direct(int fd);
 

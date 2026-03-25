@@ -26,11 +26,21 @@ typedef struct MemNode {
     struct MemNode *left, *right;
 } MemNode;
 
+/* Formato binario de entrada na SSTable (24 bytes, alinhado) */
+typedef struct {
+    uint64_t key;
+    uint64_t value;
+    uint32_t is_tombstone;
+    uint32_t _padding;
+} SSTEntry;
+#define SST_ENTRY_SIZE 24
+
 /* Indice de SSTables com min/max key para otimizar busca */
 typedef struct SSTInfo {
     char path[512];
     uint64_t min_key;
     uint64_t max_key;
+    int entry_count;    /* Numero de entradas na SSTable */
     struct SSTInfo *next;
 } SSTInfo;
 
@@ -39,7 +49,8 @@ typedef struct LSMTree {
     size_t    size;
     size_t    threshold;
     char     *data_dir;
-    pthread_mutex_t lock;
+    pthread_rwlock_t memtable_lock;  /* Protege memtable_root e size */
+    pthread_mutex_t  sst_lock;       /* Protege sst_list e sst_counter */
     SSTInfo  *sst_list;     /* Lista de SSTables (mais recente primeiro) */
     int       sst_counter;  /* Contador para nomes unicos */
 } LSMTree;
@@ -85,6 +96,7 @@ typedef struct {
     uint64_t min_key;
     uint64_t max_key;
     int      first;
+    int      entry_count;
 } FlushCtx;
 
 static void mn_flush_rec(MemNode* node, FlushCtx *ctx) {
@@ -101,22 +113,19 @@ static void mn_flush_rec(MemNode* node, FlushCtx *ctx) {
         if (node->key > ctx->max_key) ctx->max_key = node->key;
     }
 
-    /* Formatar linha */
-    char line[128];
-    int len = snprintf(line, sizeof(line), "%lu %lu %d\n",
-                       (unsigned long)node->key,
-                       (unsigned long)node->value,
-                       node->is_tombstone);
+    /* Formato binario: SSTEntry (24 bytes) */
+    SSTEntry entry = { node->key, node->value, (uint32_t)node->is_tombstone, 0 };
 
-    if (ctx->offset + (size_t)len > ctx->limit) {
+    if (ctx->offset + SST_ENTRY_SIZE > ctx->limit) {
         /* Flush do buffer cheio */
         write_direct(ctx->fd, ctx->buffer, ctx->limit, -1);
         atomic_fetch_add(&physical_bytes_written, ctx->limit);
         memset(ctx->buffer, 0, ctx->limit);
         ctx->offset = 0;
     }
-    memcpy(ctx->buffer + ctx->offset, line, (size_t)len);
-    ctx->offset += (size_t)len;
+    memcpy(ctx->buffer + ctx->offset, &entry, SST_ENTRY_SIZE);
+    ctx->offset += SST_ENTRY_SIZE;
+    ctx->entry_count++;
 
     mn_flush_rec(node->right, ctx);
 }
@@ -124,9 +133,9 @@ static void mn_flush_rec(MemNode* node, FlushCtx *ctx) {
 static void lsm_flush(LSMTree* t) {
     if (!t->memtable_root) return;
 
-    /* Gerar nome unico para SSTable */
+    /* Gerar nome unico para SSTable (formato binario) */
     char path[512];
-    snprintf(path, sizeof(path), "%s/sst_%06d.txt", t->data_dir, t->sst_counter++);
+    snprintf(path, sizeof(path), "%s/sst_%06d.sst", t->data_dir, t->sst_counter++);
 
     int fd = open_direct(path);
     if (fd == -1) return;
@@ -144,7 +153,8 @@ static void lsm_flush(LSMTree* t) {
         .fd      = fd,
         .min_key = 0,
         .max_key = 0,
-        .first   = 1
+        .first   = 1,
+        .entry_count = 0
     };
 
     mn_flush_rec(t->memtable_root, &ctx);
@@ -164,9 +174,10 @@ static void lsm_flush(LSMTree* t) {
         SSTInfo *info = (SSTInfo*)malloc(sizeof(SSTInfo));
         strncpy(info->path, path, sizeof(info->path) - 1);
         info->path[sizeof(info->path) - 1] = '\0';
-        info->min_key = ctx.min_key;
-        info->max_key = ctx.max_key;
-        info->next    = t->sst_list;
+        info->min_key     = ctx.min_key;
+        info->max_key     = ctx.max_key;
+        info->entry_count = ctx.entry_count;
+        info->next        = t->sst_list;
         t->sst_list   = info;
     }
 
@@ -187,59 +198,61 @@ LSMTree* lsm_create(size_t threshold, const char* data_dir) {
     t->data_dir      = strdup(data_dir);
     t->sst_list      = NULL;
     t->sst_counter   = 0;
-    pthread_mutex_init(&t->lock, NULL);
+    pthread_rwlock_init(&t->memtable_lock, NULL);
+    pthread_mutex_init(&t->sst_lock, NULL);
     return t;
 }
 
 void lsm_insert(LSMTree* t, uint64_t k, uint64_t v) {
-    pthread_mutex_lock(&t->lock);
+    pthread_rwlock_wrlock(&t->memtable_lock);
 
     atomic_fetch_add(&logical_bytes_written, sizeof(uint64_t) * 2);
 
     t->memtable_root = mn_insert(t->memtable_root, k, v, 0, &t->size);
     if (t->size >= t->threshold) {
+        pthread_mutex_lock(&t->sst_lock);
         lsm_flush(t);
+        pthread_mutex_unlock(&t->sst_lock);
     }
 
-    pthread_mutex_unlock(&t->lock);
+    pthread_rwlock_unlock(&t->memtable_lock);
 }
 
 void lsm_delete(LSMTree* t, uint64_t k) {
-    pthread_mutex_lock(&t->lock);
+    pthread_rwlock_wrlock(&t->memtable_lock);
 
     t->memtable_root = mn_insert(t->memtable_root, k, 0, 1, &t->size);
     if (t->size >= t->threshold) {
+        pthread_mutex_lock(&t->sst_lock);
         lsm_flush(t);
+        pthread_mutex_unlock(&t->sst_lock);
     }
 
-    pthread_mutex_unlock(&t->lock);
+    pthread_rwlock_unlock(&t->memtable_lock);
 }
 
 uint64_t* lsm_search(LSMTree* t, uint64_t k) {
-    pthread_mutex_lock(&t->lock);
+    pthread_rwlock_rdlock(&t->memtable_lock);
 
     /* 1. Buscar na MemTable */
     MemNode* cur = t->memtable_root;
     while (cur) {
         if (k == cur->key) {
             int tomb = cur->is_tombstone;
-            pthread_mutex_unlock(&t->lock);
-            /* Retorna sentinel (nao-NULL) indicando "encontrado".
-             * O chamador (main.c) nunca dereferencia o ponteiro retornado,
-             * apenas verifica NULL vs nao-NULL. */
+            pthread_rwlock_unlock(&t->memtable_lock);
             return tomb ? NULL : (uint64_t*)0x1;
         }
         else if (k < cur->key) cur = cur->left;
         else cur = cur->right;
     }
+    pthread_rwlock_unlock(&t->memtable_lock);
 
     /* 2. Buscar nos SSTables (mais recente primeiro, com filtro min/max).
-     * Copiamos a lista de SSTables sob o lock para evitar use-after-free,
-     * mas liberamos o lock antes de fazer I/O em disco (evita deadlock
-     * quando ha muitos SSTables). lsm_flush() so adiciona ao inicio da
-     * lista (prepend), entao nos existentes nunca sao modificados. */
+     * Copiamos o head da lista sob o sst_lock e liberamos antes de I/O.
+     * lsm_flush() so faz prepend, entao nos existentes nunca sao modificados. */
+    pthread_mutex_lock(&t->sst_lock);
     SSTInfo *info = t->sst_list;
-    pthread_mutex_unlock(&t->lock);
+    pthread_mutex_unlock(&t->sst_lock);
 
     while (info) {
         /* Pular SSTables que nao contem a chave */
@@ -248,22 +261,52 @@ uint64_t* lsm_search(LSMTree* t, uint64_t k) {
             continue;
         }
 
-        FILE *f = fopen(info->path, "r");
-        if (f) {
-            unsigned long fk, fv;
-            int ftomb;
-            while (fscanf(f, "%lu %lu %d", &fk, &fv, &ftomb) == 3) {
-                if ((uint64_t)fk == k) {
-                    fclose(f);
-                    return ftomb ? NULL : (uint64_t*)0x1;
+        int fd = open_direct(info->path);
+        if (fd != -1) {
+            /* Leitura binaria via O_DIRECT em paginas de 4KB */
+            void *rbuf = alloc_aligned(4096, 4096);
+            if (rbuf) {
+                int entries_per_page = 4096 / SST_ENTRY_SIZE; /* 170 */
+                int remaining = info->entry_count;
+                int64_t file_offset = 0;
+                int found = 0;
+
+                while (remaining > 0 && !found) {
+                    memset(rbuf, 0, 4096);
+                    read_direct(fd, rbuf, 4096, file_offset);
+                    int batch = (remaining < entries_per_page) ? remaining : entries_per_page;
+                    SSTEntry *entries = (SSTEntry*)rbuf;
+
+                    for (int i = 0; i < batch; i++) {
+                        if (entries[i].key == k) {
+                            found = 1;
+                            close_direct(fd);
+                            free_aligned(rbuf);
+                            return entries[i].is_tombstone ? NULL : (uint64_t*)0x1;
+                        }
+                        if (entries[i].key > k) break; /* Entradas ordenadas */
+                    }
+                    file_offset += 4096;
+                    remaining -= batch;
                 }
+                free_aligned(rbuf);
             }
-            fclose(f);
+            close_direct(fd);
         }
         info = info->next;
     }
 
     return NULL;
+}
+
+void lsm_force_flush(LSMTree* t) {
+    pthread_rwlock_wrlock(&t->memtable_lock);
+    if (t->memtable_root) {
+        pthread_mutex_lock(&t->sst_lock);
+        lsm_flush(t);
+        pthread_mutex_unlock(&t->sst_lock);
+    }
+    pthread_rwlock_unlock(&t->memtable_lock);
 }
 
 void lsm_free(LSMTree* t) {
@@ -278,7 +321,8 @@ void lsm_free(LSMTree* t) {
         info = next;
     }
 
-    pthread_mutex_destroy(&t->lock);
+    pthread_rwlock_destroy(&t->memtable_lock);
+    pthread_mutex_destroy(&t->sst_lock);
     if (t->data_dir) free(t->data_dir);
     free(t);
 }

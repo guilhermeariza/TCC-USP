@@ -24,14 +24,23 @@ struct BPTreeNode {
     BPTreeNode *prev;        /* Folha anterior */
 };
 
+/* Buffer pool de paginas sujas */
+#define BPTREE_POOL_SIZE 64
+
+typedef struct {
+    uint64_t page_ids[BPTREE_POOL_SIZE];
+    int      dirty[BPTREE_POOL_SIZE];
+    int      num_dirty;
+} BPBufferPool;
+
 typedef struct {
     BPTreeNode *root;
     int t;                   /* Grau minimo (64 para comparacao justa) */
-    pthread_mutex_t lock;
+    pthread_rwlock_t rwlock;
     int fd;                  /* File descriptor para O_DIRECT */
     void *aligned_buf;       /* Buffer alinhado 4KB */
     char *data_path;
-    unsigned int io_seed;    /* Seed para rand_r (thread-safe) */
+    BPBufferPool pool;       /* Buffer pool de paginas sujas */
 } BPTree;
 
 /* Resultado de range scan */
@@ -45,10 +54,11 @@ typedef struct {
 BPTree*       bptree_create(int t, const char *data_dir);
 void          bptree_insert(BPTree *tree, uint64_t key, uint64_t value);
 void          bptree_insert_mt(BPTree *tree, uint64_t key, uint64_t value);
-uint64_t*     bptree_search(BPTree *tree, uint64_t key);
+uint64_t*     bptree_search(BPTree *tree, uint64_t key, unsigned int *seed);
 void          bptree_delete(BPTree *tree, uint64_t key);
-BPRangeResult bptree_range_scan(BPTree *tree, uint64_t start, uint64_t end);
+BPRangeResult bptree_range_scan(BPTree *tree, uint64_t start, uint64_t end, unsigned int *seed);
 void          bptree_range_free(BPRangeResult *result);
 void          bptree_free(BPTree *tree);
+void          bptree_flush_pool(BPTree *tree);
 
 #endif

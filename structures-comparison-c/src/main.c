@@ -89,10 +89,10 @@ static void do_insert(void *s, StructType t, uint64_t key, uint64_t value) {
     }
 }
 
-static uint64_t* do_search(void *s, StructType t, uint64_t key) {
+static uint64_t* do_search(void *s, StructType t, uint64_t key, unsigned int *seed) {
     switch (t) {
-        case ST_BTREE:  return btree_search((BTree*)s, key);
-        case ST_BPTREE: return bptree_search((BPTree*)s, key);
+        case ST_BTREE:  return btree_search((BTree*)s, key, seed);
+        case ST_BPTREE: return bptree_search((BPTree*)s, key, seed);
         case ST_LSM:    return lsm_search((LSMTree*)s, key);
     }
     return NULL;
@@ -106,18 +106,18 @@ static void __attribute__((unused)) do_delete(void *s, StructType t, uint64_t ke
     }
 }
 
-static void do_range_scan(void *s, StructType t, uint64_t start, int length) {
+static void do_range_scan(void *s, StructType t, uint64_t start, int length, unsigned int *seed) {
     uint64_t end = start + (uint64_t)length;
     switch (t) {
         case ST_BTREE: {
             /* B-Tree nao tem range scan eficiente — busca individual */
             for (uint64_t k = start; k < end; k++) {
-                btree_search((BTree*)s, k);
+                btree_search((BTree*)s, k, seed);
             }
             break;
         }
         case ST_BPTREE: {
-            BPRangeResult res = bptree_range_scan((BPTree*)s, start, end);
+            BPRangeResult res = bptree_range_scan((BPTree*)s, start, end, seed);
             bptree_range_free(&res);
             break;
         }
@@ -160,19 +160,19 @@ static void* workload_worker(void *arg) {
         t0 = get_time_sec();
 
         if (roll < cfg->read_pct) {
-            do_search(w->structure, w->stype, key);
+            do_search(w->structure, w->stype, key, &w->seed);
         } else if (roll < cfg->read_pct + cfg->update_pct) {
             do_insert(w->structure, w->stype, key, (uint64_t)i);
         } else if (roll < cfg->read_pct + cfg->update_pct + cfg->insert_pct) {
             do_insert(w->structure, w->stype, key, (uint64_t)i);
         } else if (roll < cfg->read_pct + cfg->update_pct + cfg->insert_pct + cfg->scan_pct) {
-            do_range_scan(w->structure, w->stype, key, cfg->scan_length);
+            do_range_scan(w->structure, w->stype, key, cfg->scan_length, &w->seed);
         } else {
             /* Read-Modify-Write (Workload F):
              * Nao dereferenciamos o ponteiro retornado pois pode ser invalido
              * (LSM retorna ponteiro fake, B-Tree pode ter race condition apos unlock).
              * O benchmark mede a latencia do padrao read+write combinado. */
-            do_search(w->structure, w->stype, key);
+            do_search(w->structure, w->stype, key, &w->seed);
             do_insert(w->structure, w->stype, key, (uint64_t)i);
         }
 
@@ -244,7 +244,7 @@ static void run_workload(StructType stype, WorkloadConfig *wl, BenchConfig *cfg)
         zipf_init(&wz, (uint64_t)n, 0.99, wseed);
         for (int i = 0; i < cfg->warmup_ops; i++) {
             uint64_t key = zipf_next(&wz);
-            do_search(structure, stype, key);
+            do_search(structure, stype, key, &wseed);
         }
     }
 
@@ -284,6 +284,11 @@ static void run_workload(StructType stype, WorkloadConfig *wl, BenchConfig *cfg)
 
     double run_end = get_time_sec();
     double elapsed = run_end - run_start;
+
+    /* 5.1 Flush final antes de calcular WAF (corrige artefatos) */
+    if (stype == ST_BTREE)  btree_flush_pool((BTree*)structure);
+    if (stype == ST_BPTREE) bptree_flush_pool((BPTree*)structure);
+    if (stype == ST_LSM)    lsm_force_flush((LSMTree*)structure);
 
     /* 6. Merge histogramas de latencia */
     LatencyHist merged;

@@ -16,4 +16,7 @@ uint64_t* lsm_search(LSMTree* tree, uint64_t key); // Ret ptr to value or NULL
 void lsm_delete(LSMTree* tree, uint64_t key);
 void lsm_free(LSMTree* tree);
 
+/* Forca flush do memtable restante para SSTable (corrige artefato WAF<1) */
+void lsm_force_flush(LSMTree* tree);
+
 #endif
