@@ -31,6 +31,10 @@ docs/logs/
 # Docker
 .dockerignore
 
+# Compiled binaries
+*.exe
+*.out
+
 # OS files
 .DS_Store
 Thumbs.db
